@@ -306,7 +306,9 @@ class _PreSequence:
 # The GGUF's `tokenizer.ggml.pre` -> (pattern, ignore_merges, where the pattern was transcribed from).  A `pre` not
 # listed is refused: tokenizing it with another type's pattern gives plausible tokens the model was not trained on.
 PRE_TYPES = {
-    "qwen4": (QWEN35_PATTERN, False, "Qwen4 pre-tokenizer (same regex as qwen35)"),
+    # Qwen4 shares Qwen3.5's split pattern but sets BPE `ignore_merges`; keep this distinct so a
+    # tokenizer.json is classified from both its regex and its model flag.
+    "qwen4": (QWEN35_PATTERN, True, "Qwen4 tokenizer.json (Qwen35 pattern, ignore_merges=true)"),
     "qwen35": (QWEN35_PATTERN, False, ".ref/llama.cpp src/llama-vocab.cpp L396 (LLAMA_VOCAB_PRE_TYPE_QWEN35)"),
     "qwen2": (QWEN2_PATTERN, False, "llama.cpp de7fa0a3 src/llama-vocab.cpp L389 (LLAMA_VOCAB_PRE_TYPE_QWEN2)"),
     "glm4": (CHATGLM4_PATTERN, True, "llama.cpp de7fa0a3 src/llama-vocab.cpp L406 (LLAMA_VOCAB_PRE_TYPE_CHATGLM4)"),
@@ -457,7 +459,7 @@ class Tokenizer:
         return regex_str
 
     @classmethod
-    def _hf_pre(cls, regex_str: str, ignore_merges: bool) -> str:
+    def _hf_pre(cls, regex_str: str, ignore_merges: bool, prefer: str | None = None) -> str:
         """Which `pre` of PRE_TYPES the file's regex is: the shape whose pattern splits the probe strings the same
         way, preferring the one whose ignore_merges agrees with the file's (two shapes can share a pattern:
         `qwen2` and `hunyuanimage3` do, and they differ only in that).  Unknown is refused, as an unlisted `pre`
@@ -474,6 +476,10 @@ class Tokenizer:
                 hits.append(name)
         if not hits:
             raise ValueError("tokenizer.json's pre-tokenizer is not a shape XeStrata knows (%s)" % regex_str[:80])
+        # Some model families intentionally share both the same split pattern and ignore_merges.  The tokenizer
+        # config identifies Qwen4 while the tokenizer.json alone cannot distinguish it from those equivalent shapes.
+        if prefer in hits:
+            return prefer
         return sorted(hits)[0]
 
     @classmethod
@@ -486,6 +492,13 @@ class Tokenizer:
         if f.is_dir():
             f = f / "tokenizer.json"
         j = json.loads(f.read_text(encoding="utf-8"))
+        tokenizer_class = None
+        config_path = f.parent / "tokenizer_config.json"
+        if config_path.is_file():
+            try:
+                tokenizer_class = json.loads(config_path.read_text(encoding="utf-8")).get("tokenizer_class")
+            except (OSError, json.JSONDecodeError) as e:
+                raise ValueError("%s: cannot read tokenizer_config.json: %s" % (f.parent, e)) from e
         model = j.get("model") or {}
         vocab = model.get("vocab")
         if not isinstance(vocab, dict):
@@ -520,7 +533,8 @@ class Tokenizer:
                 raise ValueError("%s: a ByteLevel pre-tokenizer with a prefix space or without its regex" % f)
             pre = "gpt2"
         else:
-            pre = cls._hf_pre(cls._hf_regex(pt), bool(model.get("ignore_merges")))
+            pre = cls._hf_pre(cls._hf_regex(pt), bool(model.get("ignore_merges")),
+                              "qwen4" if tokenizer_class in ("Qwen4Tokenizer", "Qwen4TokenizerFast") else None)
         if model.get("dropout") not in (None, 0, 0.0):
             raise ValueError("%s: a BPE dropout of %r is not supported" % (f, model["dropout"]))
         if model.get("continuing_subword_prefix") or model.get("end_of_word_suffix"):

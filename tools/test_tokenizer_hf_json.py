@@ -65,9 +65,12 @@ def fixture_doc(with_normalizer=False, ignore_merges=True, pattern=HUNYUANIMAGE3
     }
 
 
-def write_fixture(dirpath: Path, doc) -> Path:
+def write_fixture(dirpath: Path, doc, tokenizer_class=None) -> Path:
     p = dirpath / "tokenizer.json"
     p.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+    if tokenizer_class:
+        (dirpath / "tokenizer_config.json").write_text(json.dumps({"tokenizer_class": tokenizer_class}),
+                                                        encoding="utf-8")
     return p
 
 
@@ -122,6 +125,16 @@ class FromHfReadsTheFile(unittest.TestCase):
         """`qwen2` and `hunyuanimage3` share their pattern; the file's own flag says which this is."""
         for im, want in ((True, ST.HUNYUANIMAGE3_PRE), (False, "qwen2")):
             self.assertEqual(self.tok(ignore_merges=im).pre, want)
+
+    def test_qwen4_uses_qwen35_pattern_and_ignore_merges(self):
+        """Qwen4 shares a split shape with other tokenizers; tokenizer_config identifies it unambiguously."""
+        p = write_fixture(self.dir, fixture_doc(ignore_merges=True, pattern=ST.QWEN35_PATTERN),
+                          tokenizer_class="Qwen4Tokenizer")
+        tok = ST.Tokenizer.from_hf(p)
+        self.assertEqual(tok.pre, "qwen4")
+        self.assertTrue(tok.ignore_merges)
+        # This fixture contains the whole word in vocab; ignore_merges must preserve that token.
+        self.assertEqual(tok.encode("abc", parse_special=False), [258])
 
     def test_a_normalizer_is_refused(self):
         with self.assertRaises(ValueError):
