@@ -7,6 +7,13 @@ SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 
 English | [日本語](README.ja.md)
 
+> **Qwen4 development fork:** this repository contains ongoing Qwen4-35B-A3B
+> support work. Qwen4 component and training-kernel validation has been run on
+> one Intel Arc Pro B70 using the `free` SYCL/Level Zero build. Full Qwen4 model
+> inference, MTP, long-context operation, other GPUs, and other build modes are
+> **unverified**. See [the validation record](docs/QWEN4_B70.md). This fork aims
+> to remain hardware-independent; B70-specific workarounds are backend-scoped.
+
 **XeStrata is an all-in-one local AI platform built to bring a ChatGPT-class experience to a single PC.**
 Chat, coding-agent APIs, vision, image generation and editing, SVG vectorization, video upscaling and tracking,
 translation, and LoRA training all run on one or more Intel Arc, AMD Radeon (RDNA2 or later), or NVIDIA GPUs.
@@ -89,6 +96,10 @@ systems, setup picks the first model that fits in this order:
 | 3 | **SenseNova-Loop-9B (QSA)** | 9B (dense) | Vision support; Q5_K_M on a 20 GB card |
 | 4 | **Qwen3.5-2B** | 2B (dense) | Small GPU or CPU-only PC |
 
+Qwen4-35B-A3B Q4_K_M is under active development as a local GGUF model. It is
+not yet listed as a generally supported/setup model: end-to-end inference and
+MTP have not been verified. See [Qwen4 B70 status](docs/QWEN4_B70.md).
+
 Inkling-2-Mini, Usuzumi-Inkling-2-Mini-A2.5B (v2), ERNIE-5.5, GigaChat 4 37B-A4B, Edge0, Ornith-1.5, llm-jp-4.1,
 Qwen3.6-35B-A3B, Qwen3.5-9B/0.8B, GLM-5.3-Flash, local GGUFs (`--gguf`), and `image-only` mode are also supported. See
 **[docs/MODELS.md](docs/MODELS.md)** for the full catalog.
@@ -117,6 +128,10 @@ Full per-distribution commands, first-time setup, background service, updating, 
    terminal; [instructions](docs/INSTALL.md#3-windows-7z)).
 
 Building and installing from source with `./setup.sh` is in [docs/BUILD.md](docs/BUILD.md#installing-from-the-source).
+Build modes are `free` and `contrib-llvm`; only the `free` SYCL/Level Zero path
+has been used for the Qwen4 B70 component checks recorded in this fork. Qwen4
+on `contrib-llvm`, NVIDIA/CUDA, AMD/ROCm, Windows, and other untested
+configurations remains **unverified**.
 
 ## Using it
 

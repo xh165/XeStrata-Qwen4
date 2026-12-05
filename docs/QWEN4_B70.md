@@ -1,6 +1,9 @@
 # Qwen4-35B-A3B Q4_K_M on Intel Arc Pro B70
 
-Status: development snapshot; model inference on B70 is **not yet verified**.
+Status: Qwen4 model inference on B70 is **not yet verified**. The B70 component
+and image-training validation failures described below have since been fixed
+or routed around and rerun successfully; this does not establish Qwen4 inference
+support.
 
 This note records the local Qwen4 enablement work and the boundary reached on one
 Intel Arc Pro B70 system. It deliberately does not present community results as
@@ -59,46 +62,34 @@ or generates correctly on the GPU. The original GGUF was not overwritten.
 
 ## Build and test results
 
-The isolated `q4_lite` free-mode engine built successfully with the pinned
-toolchain. `--version` and `--help` ran. CTest ran 26 tests: 18 passed, 5 were
-skipped, and 3 failed (CTest reported 88% passed with skipped tests excluded).
-The passing tests include
-tokenizer-adjacent infrastructure, GDN chunk, W8A8 GEMM, PLE reader, and several
-image parity checks. These are component tests, not Qwen4 end-to-end inference.
+The isolated `q4_lite` free-mode engine builds with the pinned toolchain.
+`--version` and `--help` ran. The following checks were completed on the B70
+after fixing the validation failures; these are component and training-path
+checks, not Qwen4 end-to-end inference:
 
-Failures:
+- `moss_dit_parity`: passed with the default Level Zero path selecting Q8_0.
+  W8A8 remains an explicit opt-in (`STRATA_MOSS_W8A8=1`) and still exceeds the
+  tested parity tolerances on this B70. The default change does not claim to fix
+  W8A8 numerics.
+- Full Mage-Flow reference parity: `mf_train_ref` reported `0 over tolerance`,
+  including DoRA, real-shape DoRA, LoKr, real-shape LoKr, LoKr attention, and
+  causal attention.
+- `ctest -R image_lora_selftest --output-on-failure`: 1/1 passed.
+- The relevant targets (`moss_dit_parity`, `strata-image-mf-train-probe`, and
+  `strata-image-lora-probe`) built successfully in the isolated build tree.
+- `python3 tools/settings_register.py --check` and `git diff --check` passed.
 
-1. `moss_dit_parity`: three W8A8 comparisons exceeded their tolerances. Reported
-   relative errors were 1.68e-2 (tolerance 1e-2), 6.86e-3 (5e-3), and 1.01e-2
-   (5e-3). The FP16 checks in the same test passed.
-2. `mf_train_parity`: one `lora_zero_rows` training GEMM on the engine's own
-   kernel path failed to run. Level Zero returned
-   `UR_RESULT_ERROR_DEVICE_LOST` (error 20). Before device loss, the reference
-   comparison also reported 15 values over tolerance.
-3. `image_lora_selftest`: failed in the same CTest run; the log records a fatal
-   Level Zero device-lost event during GPU work.
+The fixes add a serial fallback for irregular/narrow XMX GEMM shapes whose
+subgroup path left output elements unwritten, a bounded scalar LoRA input
+gradient fallback for small DoRA shapes, and a Level Zero causal-attention path
+that avoids a reproducible crash in the oneDNN Graph / IGC `sdpa_bwd` JIT route.
+The latter is a workaround; it is not an IGC fix. GPU validation tests are
+serialized with a CTest resource lock to avoid concurrent use of the shared
+device.
 
-Around the device-lost event, the kernel log recorded Xe GT PPGTT page faults
-with `-ENOENT`, an engine memory CAT error, a CCS engine reset, and a timed-out
-job. A GPU hang marker and device coredump were reported. This establishes that
-the GPU runtime became unhealthy during the test run; it does not establish the
-root cause or prove a hardware defect.
-
-The run used `ctest -j 8`, while the image/training tests submit work to the same
-physical GPU. The tests had no shared-device resource lock. That makes
-concurrent GPU resource/queue contention a credible contributor, but the log
-does not prove it was the sole cause. A CTest resource lock has now been added
-for the image/training GPU tests so `ctest -j` will not overlap them. The
-observed numeric mismatches remain unconfirmed until those tests are rerun
-serially on a recovered device; tolerances were not relaxed.
-
-The patched CMake project was reconfigured on the isolated build tree, and its
-CTest JSON manifest lists the image/training GPU tests under the same
-`strata_gpu` resource lock. This verifies test scheduling metadata only; no GPU
-test was rerun after the device-lost event.
-
-No GPU reset or host reboot was performed as part of the follow-up. Further GPU
-tests were stopped to preserve the state and avoid compounding the failure.
+These results establish that the listed component tests passed under the
+recorded setup. They do not establish that the earlier device-lost event had a
+single root cause or that all GPU workloads are stable.
 
 ## Not verified
 
@@ -109,13 +100,14 @@ tests were stopped to preserve the state and avoid compounding the failure.
   the current engine's existing MTP eligibility path is not yet confirmed for
   `qwen4exp`.
 - Full 1M context, vision, long-context retrieval, or training.
-- The untested hardware and build configurations listed in the project plan.
+- The untested hardware and build configurations listed in the project plan,
+  including `contrib-llvm`, CUDA/NVIDIA, ROCm/AMD, Windows, and other B70
+  systems.
 
 ## Safe continuation
 
-Before another GPU test, recover the B70 runtime through the operator's normal
-device recovery procedure and confirm the device is healthy. Then first rerun
-only the smallest relevant isolated self-test; do not load the full Qwen4 model
-until device stability is established. Investigate the failing W8A8 parity and
-training-kernel path separately. Keep inference, MTP, and training claims marked
-unverified until directly exercised.
+The next Qwen4 milestone is an isolated model-load and short inference check on
+a healthy B70, followed by context and MTP validation. Keep those capabilities
+and all performance claims marked unverified until directly exercised. If
+testing W8A8, treat it as a separate numerical-validation task; the default
+Level Zero configuration uses Q8_0 for MOSS image operations.
