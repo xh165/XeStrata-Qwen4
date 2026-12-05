@@ -1276,6 +1276,9 @@ if(STRATA_ENABLE_XE)
     else()
       list(APPEND _strata_onednn_args -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}
                                       -DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER})
+      # CMake 4.2 rejects oneDNN's Ninja install-RPATH relink unless the external build uses its install RPATH from
+      # the outset (the engine itself still keeps its normal build/install RPATH settings).
+      list(APPEND _strata_onednn_args -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON)
       if(CMAKE_CXX_COMPILER_LAUNCHER)
         list(APPEND _strata_onednn_args -DCMAKE_CXX_COMPILER_LAUNCHER=${CMAKE_CXX_COMPILER_LAUNCHER}
                                         -DCMAKE_C_COMPILER_LAUNCHER=${CMAKE_CXX_COMPILER_LAUNCHER})
