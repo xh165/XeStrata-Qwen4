@@ -84,6 +84,19 @@ job. A GPU hang marker and device coredump were reported. This establishes that
 the GPU runtime became unhealthy during the test run; it does not establish the
 root cause or prove a hardware defect.
 
+The run used `ctest -j 8`, while the image/training tests submit work to the same
+physical GPU. The tests had no shared-device resource lock. That makes
+concurrent GPU resource/queue contention a credible contributor, but the log
+does not prove it was the sole cause. A CTest resource lock has now been added
+for the image/training GPU tests so `ctest -j` will not overlap them. The
+observed numeric mismatches remain unconfirmed until those tests are rerun
+serially on a recovered device; tolerances were not relaxed.
+
+The patched CMake project was reconfigured on the isolated build tree, and its
+CTest JSON manifest lists the image/training GPU tests under the same
+`strata_gpu` resource lock. This verifies test scheduling metadata only; no GPU
+test was rerun after the device-lost event.
+
 No GPU reset or host reboot was performed as part of the follow-up. Further GPU
 tests were stopped to preserve the state and avoid compounding the failure.
 

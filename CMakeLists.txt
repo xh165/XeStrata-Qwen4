@@ -1833,6 +1833,21 @@ if(STRATA_ENABLE_XE)
       set_tests_properties(mf_pre_cache PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
     endif()
   endif()
+  # These image and training probes submit work to the same physical GPU. Running them concurrently can exhaust
+  # device-local allocations or interleave long-lived queues; on Level Zero this has produced device-lost and reset
+  # events that then contaminate otherwise independent parity results. Keep the GPU-using image tests mutually
+  # exclusive under `ctest -j`; CPU-only tests remain parallel.
+  set(_strata_image_gpu_tests
+      image_lora_selftest img_start_test img_crop_test tile_sides_test qi_attn_parity w8_roundtrip_parity i8_means_test
+      rows_i8_width_parity im2col_parity seedvr2_convrot_parity i8_gemm_parity gemm_w8a8_llm_parity gdn_chunk_parity
+      moss_text_parity qwen3vl_text_parity moss_dit_parity)
+  list(APPEND _strata_image_gpu_tests mf_train_parity mf_train_parity_library mf_block_parity mf_block_parity_rows
+       mf_block_parity_rows_mlp)
+  foreach(_strata_test IN LISTS _strata_image_gpu_tests)
+    if(TEST ${_strata_test})
+      set_tests_properties(${_strata_test} PROPERTIES RESOURCE_LOCK strata_gpu)
+    endif()
+  endforeach()
   add_executable(strata-image-hunyuanimage3-probe src/image/hunyuanimage3_probe.cpp)
   target_link_libraries(strata-image-hunyuanimage3-probe PRIVATE strata_image)
   add_executable(strata-image-vision-probe src/image/qi_vision_probe.cpp)
