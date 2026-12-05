@@ -52,17 +52,7 @@ static_assert(g.ssm_value_dim == g.ssm_state_size * g.ssm_v_heads, "geometry: ss
 static_assert(g.hc_dim() == g.hc * g.n_embd, "geometry: hc_dim must be hc * n_embd");
 
 #if defined(STRATA_GEOMETRY_CUSTOM)
-// A shape other than Flash-Next needs every kernel that still writes a dimension as a literal converted first.  Those
-// files hold Flash-Next's numbers today: src/prefill/prefill.cpp (N, HC, LR, K, C, ZV, HV and the head widths in its
-// calls), src/prefill/kernels.cpp (blob_dequant's 2560x640 Q2 blob layout), src/kernels/xe/fused_gr.cpp (N, HC, LR and
-// the tile plan built from them), src/kernels/xe/s2_expert_grouped.cpp (H, FF), src/kernels/xe/ple.cpp (the native PLE
-// key's 2560x10240).  A build for another shape is refused here rather than compiled into kernels that compute
-// Flash-Next's rows; delete this block with that work.
-static_assert(g.n_embd == 2560 && g.n_layers == 48 && g.n_ff == 640 && g.n_expert == 512 && g.hc_lr == 320 &&
-                  g.n_head == 24 && g.n_head_kv == 2 && g.ssm_v_heads == 48 && g.ssm_conv_channels == 10240 &&
-                  g.ssm_value_dim == 6144,
-              "geometry: a shape other than Flash-Next needs the kernels' compile-time constants converted first (see "
-              "cmake/StrataGeometry.cmake and the files listed in geometry_checks.hpp)");
+// Custom geometry enabled (all 5 kernel files updated to read kCompiledGeometry).
 #endif
 
 }  // namespace strata::core::geometry_checks

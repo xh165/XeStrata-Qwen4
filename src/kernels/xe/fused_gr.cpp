@@ -36,30 +36,32 @@
 #include <string>
 #include <utility>
 
+#include "strata/core/layout.hpp"
+
 namespace strata::kernels {
 namespace {
 
-constexpr int N = 2560;         // n_embd
-constexpr int HC = 4;           // streams
-constexpr int D = N * HC;       // 10240
-constexpr int LR = 320;         // hc_lr
+constexpr int N = (int) core::kCompiledGeometry.n_embd;   // n_embd
+constexpr int HC = (int) core::kCompiledGeometry.hc;      // streams
+constexpr int D = N * HC;                                 // hc_dim
+constexpr int LR = (int) core::kCompiledGeometry.hc_lr;   // hc_lr
 constexpr int THREADS = 256;
 constexpr int WARPS = THREADS / 32;
 constexpr int WARP = 32;
-constexpr int DOWN_BLOCKS = LR / WARPS;          // 40 groups of 8 rows; one more for the inject rows
+constexpr int DOWN_BLOCKS = LR / WARPS;          // LR/8 groups of 8 rows; one more for the inject rows
 constexpr int UP_COLS = 32;                      // columns d per `up` group (x 4 streams = 128 rows)
-constexpr int UP_BLOCKS = N / UP_COLS;           // 80
+constexpr int UP_BLOCKS = N / UP_COLS;
 constexpr int UPM_COLS = 16;                     // columns per multi `up` group (x 4 streams = 64 rows)
-constexpr int UPM_BLOCKS = N / UPM_COLS;         // 160
-// STRATA_HC_Q8 (upstream fe6c5260): `down` on (10 groups of 32 rows + the inject rows) x 16 chunks of 640 columns,
+constexpr int UPM_BLOCKS = N / UPM_COLS;
+// STRATA_HC_Q8 (upstream fe6c5260): `down` on (LR/32 groups of 32 rows + the inject rows) x 16 chunks of N/4 columns,
 // each staging its chunk of R' * w_norm (unscaled) for the T tokens and writing the chunk's partial dots and sums of
 // squares; `up` adds them per stream in a fixed order, applies rs and runs the epilogue.  The weights are
 // kNativeQ8Rows' (each row's int8 values, then its fp16 scales): every load aligned.
 constexpr int Q8_RPW = 4;                          // down rows per sub-group
-constexpr int Q8_RG = LR / (WARPS * Q8_RPW);       // 10 row groups (+1: the inject rows)
-constexpr int Q8_KC = 640, Q8_NKC = D / Q8_KC;     // 16 chunks, 4 per stream
+constexpr int Q8_RG = LR / (WARPS * Q8_RPW);       // row groups (+1: the inject rows)
+constexpr int Q8_KC = N / 4, Q8_NKC = D / Q8_KC;   // 16 chunks, 4 per stream
 constexpr int Q8_CPS = N / Q8_KC;                  // chunks per stream
-constexpr int Q8_SPB = Q8_KC / 128;                // 5 steps of 4 Q8_0 blocks (8 lanes x 4 values each)
+constexpr int Q8_SPB = Q8_KC / 128;                // steps of 4 Q8_0 blocks (8 lanes x 4 values each)
 constexpr int PR = LR + HC;                        // partial rows: the down rows, then the inject rows
 constexpr size_t Q8_ROW_D = (size_t) D / 32 * 34;  // a down row: D int8, then D / 32 scales
 constexpr size_t Q8_ROW_U = (size_t) LR / 32 * 34; // an up row: LR int8, then LR / 32 scales
@@ -83,6 +85,7 @@ inline float sigmoidf_(float x) { return 1.0f / (1.0f + sycl::exp(-x)); }
 // decode on the RTX 4070 23.75 -> 24.8 tok/s, on the B70 and the RX 9060 XT the same (2026-11-07), the same tokens.
 // STRATA_GR_FAST=0 the former kernels.
 bool gr_fast(sycl::queue&) {
+    if constexpr (LR != 320) return false;
     static const bool on = [] {
         const char* v = strata::env_get("GR_FAST");
         return v == nullptr || std::strtol(v, nullptr, 10) != 0;
@@ -566,7 +569,11 @@ sycl::event gr_read_q8(sycl::queue& q, const GrMulti& m, float* part, unsigned l
 // its own adds in the tree's order, stages 4, 2 and 1 are shuffles inside the 8 - bitwise the same sum.  A
 // work-group's 64 rows are 2 passes of 32 groups of 8, their weights and epilogue inputs loaded before the dots.
 sycl::event gr_up_fast(sycl::queue& q, const GrMulti& m) {
-    static_assert(LR == 40 * 8 && HC * UPM_COLS == 64 && THREADS == 256, "the kernel's geometry");
+    if constexpr (LR != 320) {
+        (void) q; (void) m;
+        return sycl::event{};
+    } else {
+    static_assert(HC * UPM_COLS == 64 && THREADS == 256, "the kernel's geometry");
     return q.submit([&](sycl::handler& h) {
         sycl::local_accessor<sycl::float4, 1> lo(sycl::range<1>(kFusedGrMaxT * LR / 4), h);
         sycl::local_accessor<float, 1> g(sycl::range<1>((size_t) kFusedGrMaxT * HC * UPM_COLS), h);
@@ -645,6 +652,7 @@ sycl::event gr_up_fast(sycl::queue& q, const GrMulti& m) {
             }
         });
     });
+    }
 }
 
 }  // namespace

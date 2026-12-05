@@ -46,10 +46,13 @@
 #include <memory>
 #include <string>
 
+#include "strata/core/layout.hpp"
+
 namespace strata::prefill {
 namespace {
 
-constexpr int N = 2560, HC = 4, D = N * HC, LR = 320;
+constexpr int N = (int) core::kCompiledGeometry.n_embd, HC = (int) core::kCompiledGeometry.hc, D = N * HC,
+              LR = (int) core::kCompiledGeometry.hc_lr, FF = (int) core::kCompiledGeometry.n_ff;
 constexpr int S = 128;   // a GDN head's width (the shapes: struct Gdn below)
 constexpr int WARP = 32;
 
@@ -94,25 +97,26 @@ constexpr int CB = 32, NCB = S / CB;
 // [2560][10] f16
 template <bool HALF>
 void blob_dequant_launch(sycl::queue& q, const uint8_t* blob, uint16_t* gu16, uint16_t* d16) {
-    constexpr size_t O_D_CODES = (size_t) 1280 * 640, O_GU_SC = O_D_CODES + (size_t) 2560 * 160,
-                     O_D_SC = O_GU_SC + (size_t) 1280 * 40 * 2;
-    const int64_t n_gu = 1280LL * 640, n_d = 2560LL * 160;
+    constexpr int64_t FF2 = (int64_t) 2 * FF, ROW_GU = N / 4, ROW_D = FF / 4, SC_GU = N / 64, SC_D = FF / 64;
+    constexpr size_t O_D_CODES = (size_t) FF2 * ROW_GU, O_GU_SC = O_D_CODES + (size_t) N * ROW_D,
+                     O_D_SC = O_GU_SC + (size_t) FF2 * SC_GU * 2;
+    const int64_t n_gu = FF2 * ROW_GU, n_d = (int64_t) N * ROW_D;
     q.parallel_for(sycl::range<1>((size_t) (n_gu + n_d)), [=](sycl::id<1> id) {
         const int64_t i = (int64_t) id[0];   // one work-item per 4 weights (one code byte)
         auto out = [](float v) -> uint16_t { return HALF ? hf(v) : bf(v); };
         if (i < n_gu) {
-            const int64_t row = i / 640, byte = i % 640;
-            const uint8_t c = blob[row * 640 + byte];
-            const uint8_t* sp = blob + O_GU_SC + (size_t) (row * 40 + (byte * 4) / 64) * 2;
+            const int64_t row = i / ROW_GU, byte = i % ROW_GU;
+            const uint8_t c = blob[row * ROW_GU + byte];
+            const uint8_t* sp = blob + O_GU_SC + (size_t) (row * SC_GU + (byte * 4) / 64) * 2;
             const float d = kernels::f32_from_f16((uint16_t) (sp[0] | (sp[1] << 8)));
-            uint16_t* o = gu16 + row * 2560 + byte * 4;
+            uint16_t* o = gu16 + row * N + byte * 4;
             for (int k = 0; k < 4; ++k) o[k] = out((float) (((c >> (2 * k)) & 3) - 1) * d);
         } else {
-            const int64_t j = i - n_gu, row = j / 160, byte = j % 160;
-            const uint8_t c = blob[O_D_CODES + row * 160 + byte];
-            const uint8_t* sp = blob + O_D_SC + (size_t) (row * 10 + (byte * 4) / 64) * 2;
+            const int64_t j = i - n_gu, row = j / ROW_D, byte = j % ROW_D;
+            const uint8_t c = blob[O_D_CODES + row * ROW_D + byte];
+            const uint8_t* sp = blob + O_D_SC + (size_t) (row * SC_D + (byte * 4) / 64) * 2;
             const float d = kernels::f32_from_f16((uint16_t) (sp[0] | (sp[1] << 8)));
-            uint16_t* o = d16 + row * 640 + byte * 4;
+            uint16_t* o = d16 + row * FF + byte * 4;
             for (int k = 0; k < 4; ++k) o[k] = out((float) (((c >> (2 * k)) & 3) - 1) * d);
         }
     });
@@ -1341,9 +1345,9 @@ void blob_dequant_f16(const uint8_t* blob, uint16_t* gu16, uint16_t* down16, voi
 }
 void swiglu_interleaved(const float* gu, uint16_t* h16, int64_t n, void* stream) {
     if (n <= 0) return;
-    kernels::rows16::saturated(Q(stream), n * 640, h16, [=](int64_t i) {
-        const int64_t r = i / 640, k = i % 640;
-        return kernels::rows16::swiglu(gu[r * 1280 + 2 * k], gu[r * 1280 + 2 * k + 1]);
+    kernels::rows16::saturated(Q(stream), n * FF, h16, [=](int64_t i) {
+        const int64_t r = i / FF, k = i % FF;
+        return kernels::rows16::swiglu(gu[r * (2 * FF) + 2 * k], gu[r * (2 * FF) + 2 * k + 1]);
     });
 }
 void swiglu_pair(const float* g, const float* u, uint16_t* h16, int64_t n, void* stream, int64_t width, int64_t ld) {
@@ -1733,9 +1737,11 @@ void rope(float* x, int64_t T, int64_t heads, int64_t dim, int64_t ld, int64_t p
     strata::kernels::rope_rows(x, x, T, heads, (int) dim, ld, ld, 64, scaling, nullptr, pos0, stream);
 }
 void split_q(const float* qf, float* q, int64_t T, void* stream) {
-    Q(stream).parallel_for(sycl::range<1>((size_t) (T * 24 * 256)), [=](sycl::id<1> id) {
-        const int64_t i = (int64_t) id[0], t = i / ((int64_t) 24 * 256), h = (i / 256) % 24, d = i % 256;
-        q[i] = qf[t * 24 * 512 + h * 512 + d];
+    constexpr int64_t NH = core::kCompiledGeometry.n_head;
+    constexpr int64_t HD = core::kCompiledGeometry.head_dim;
+    Q(stream).parallel_for(sycl::range<1>((size_t) (T * NH * HD)), [=](sycl::id<1> id) {
+        const int64_t i = (int64_t) id[0], t = i / (NH * HD), h = (i / HD) % NH, d = i % HD;
+        q[i] = qf[t * NH * (2 * HD) + h * (2 * HD) + d];
     });
 }
 

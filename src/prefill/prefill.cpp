@@ -131,9 +131,14 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 constexpr float EPS = 1e-6f;
-constexpr int64_t N = 2560, HC = 4, D = N * HC, LR = 320, kModelK = 10;
+constexpr int64_t N = strata::core::kCompiledGeometry.n_embd, HC = strata::core::kCompiledGeometry.hc, D = N * HC,
+                  LR = strata::core::kCompiledGeometry.hc_lr, FF = strata::core::kCompiledGeometry.n_ff, FF2 = 2 * FF,
+                  NH = strata::core::kCompiledGeometry.n_head, HD = strata::core::kCompiledGeometry.head_dim,
+                  Q_DIM = NH * HD, QF_DIM = 2 * Q_DIM, kModelK = 10;
 int64_t g_prefill_k = 0;   // Prefill::set_moe_top_k: 0 follows SessionState::k
-constexpr int64_t C = 10240, ZV = 6144, HV = 48;
+constexpr int64_t C = strata::core::kCompiledGeometry.ssm_conv_channels,
+                  ZV = strata::core::kCompiledGeometry.ssm_value_dim,
+                  HV = strata::core::kCompiledGeometry.ssm_v_heads;
 // plan v0.3 P6: staging holds the largest blob of the pack (a native pack's blobs differ per layer)
 inline int64_t MAXBLOB() { return (int64_t) strata::kernels::cpu::expert_layout().max_blob; }
 constexpr int STAGE = 8;           // host->device expert staging ring (chunks below STREAM_ALL_MIN)
@@ -365,7 +370,7 @@ inline bool hc_in_region() { static const bool v = !env_off("PREFILL_HC_IN_REGIO
 inline bool xs_in_dm() { static const bool v = !env_off("PREFILL_XS_IN_DM"); return v; }
 // Experts dequantized (FP16) before one grouped product: G of them take G x 9.4 MiB (--prefill-experts)
 int g_expert_group = 16;
-constexpr int64_t GU_ELEMS = 1280ll * 2560, D_ELEMS = 2560ll * 640;
+constexpr int64_t GU_ELEMS = FF2 * N, D_ELEMS = N * FF;
 
 double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
 
@@ -1177,8 +1182,8 @@ void qsa_attention(const float* q, const strata::kernels::QsaAttnPools& pools, c
                                                    steps + t * strata::kernels::kStepCount, cap,
                                                    shapes, scratch, out + t * ZV, nb, stream);
         }
-    if (pools.k_i4r != nullptr) strata::kernels::fwht_i4r(out, n * 24, (int) shapes.head_dim, true, stream);
-    else if (rotate) strata::kernels::fwht256_inplace_cuda(out, n * 24, stream);
+    if (pools.k_i4r != nullptr) strata::kernels::fwht_i4r(out, n * shapes.n_head, (int) shapes.head_dim, true, stream);
+    else if (rotate) strata::kernels::fwht256_inplace_cuda(out, n * shapes.n_head, stream);
 }
 
 // Temporary 1-layer VRAM staging buffer for Twindex prompt prefill: copies active pooled blocks from host USM once
@@ -1526,7 +1531,7 @@ uint64_t gdn_set_bytes(size_t T) {
 uint64_t qsa_set_bytes(size_t T, int64_t cap, int64_t max_blocks, int64_t sel_batch, int64_t attn_batch,
                        const strata::kernels::QsaShapes& s) {
     Alloc a; a.count_only = true; bool ok = true;
-    a.take<float>(T * 512, ok); a.take<float>(T * 512, ok); a.take<float>(T * 12288, ok); a.take<float>(T * ZV, ok);
+    a.take<float>(T * 512, ok); a.take<float>(T * 512, ok); a.take<float>(T * QF_DIM, ok); a.take<float>(T * ZV, ok);
     a.take<float>(T * 128, ok); a.take<float>(T * 512, ok); a.take<float>(T * ZV, ok); a.take<uint16_t>(T * ZV, ok);
     a.take<int32_t>(T * (size_t) cap, ok);
     a.take<float>((size_t) sel_batch * (size_t) max_blocks, ok);
@@ -1675,8 +1680,8 @@ const MmqPlan& mmq_plan() {
             // the experts' width: the shell's, or a latent pack's (Edge0: its experts take the D stage's rows); the
             // products below are written for 640-wide experts
             const int64_t ew = lay.fmt[(size_t) l].n_embd;
-            if (!mmq::supported(gt) || !mmq::supported(dt) || lay.fmt[(size_t) l].n_ff != 640 ||
-                lay.fmt[(size_t) l].up_off != mmq::matrix_bytes(gt, 640, ew) ||
+            if (!mmq::supported(gt) || !mmq::supported(dt) || lay.fmt[(size_t) l].n_ff != FF ||
+                lay.fmt[(size_t) l].up_off != mmq::matrix_bytes(gt, FF, ew) ||
                 lay.fmt[(size_t) l].had_gu || lay.fmt[(size_t) l].had_d) {
                 p.fallback = true;
                 p.layer_fallback = true;
@@ -1685,21 +1690,21 @@ const MmqPlan& mmq_plan() {
             p.layer[(size_t) l] = 1;
             p.any = true;
             p.canon = p.canon || canon_prefill_layer(lay.fmt[(size_t) l]);
-            p.gu_max = std::max(p.gu_max, mmq::matrix_bytes(gt, 1280, ew));
+            p.gu_max = std::max(p.gu_max, mmq::matrix_bytes(gt, FF2, ew));
             // NVFP4: each expert's down slot keeps the blob's tail after its rows (mmq::TailAt)
             const size_t tail = lay.fmt[(size_t) l].tail_off ? strata::kernels::nvfp4::kTailBytes : 0;
-            p.d_max = std::max(p.d_max, mmq::matrix_bytes(dt, ew, 640) + tail);
+            p.d_max = std::max(p.d_max, mmq::matrix_bytes(dt, ew, FF) + tail);
         }
         // the products' forms timed for each layer's types (Intel's XMX take two), before the int8 and FP16 paths are
         // timed against each other below
         for (int64_t l = 0; l < layers; ++l)
             if (p.layer[(size_t) l]) {
                 const int64_t ew = lay.fmt[(size_t) l].n_embd;
-                mmq::choose_forms(lay.fmt[(size_t) l].gu_type, 1280, ew, 16, nullptr);
-                mmq::choose_forms(lay.fmt[(size_t) l].d_type, ew, 640, 16, nullptr);
+                mmq::choose_forms(lay.fmt[(size_t) l].gu_type, FF2, ew, 16, nullptr);
+                mmq::choose_forms(lay.fmt[(size_t) l].d_type, ew, FF, 16, nullptr);
                 if (canon_prefill_layer(lay.fmt[(size_t) l])) {
-                    mmq::choose_forms(strata::kernels::iq_mmq_fx(lay.fmt[(size_t) l].gu_type), 1280, ew, 16, nullptr);
-                    mmq::choose_forms(strata::kernels::iq_mmq_fx(lay.fmt[(size_t) l].d_type), ew, 640, 16, nullptr);
+                    mmq::choose_forms(strata::kernels::iq_mmq_fx(lay.fmt[(size_t) l].gu_type), FF2, ew, 16, nullptr);
+                    mmq::choose_forms(strata::kernels::iq_mmq_fx(lay.fmt[(size_t) l].d_type), ew, FF, 16, nullptr);
                 }
             }
         // by the rows a layer's experts average, against this GPU's timing (a latent pack's experts have no FP16 path,
@@ -1803,7 +1808,7 @@ Alloc moe_front_layout(size_t T, int64_t n_expert) {
     a.take<float>(T * n_expert, ok); a.take<float>(T * kModelK, ok); a.take<int32_t>(T * kModelK, ok); a.take<int32_t>(T * kModelK, ok);
     a.take<int32_t>(T * kModelK, ok);
     const size_t GR = mp.any && !fb ? (size_t) mmq_group_rows_cap(T) : T * kModelK;   // as carve()
-    a.take<float>(GR * 1280, ok);
+    a.take<float>(GR * FF2, ok);
     a.take<float>(T * kModelK * N, ok); a.take<float>(T * N, ok); a.take<float>(T, ok);
     return a;
 }
@@ -1813,16 +1818,16 @@ uint64_t moe_set_bytes(size_t T, int64_t n_expert) {
     const size_t GR = mp.any && !fb ? (size_t) mmq_group_rows_cap(T) : T * kModelK;
     Alloc a = moe_front_layout(T, n_expert);
     bool ok = true;
-    a.take<float>(T * 640, ok); a.take<float>(T * 640, ok); a.take<uint16_t>(T * 640, ok);
+    a.take<float>(T * FF, ok); a.take<float>(T * FF, ok); a.take<uint16_t>(T * FF, ok);
     Alloc q8 = a;
     if (fb) {
         if (!xs_in_dm()) a.take<uint16_t>(T * kModelK * N, ok);
-        a.take<uint16_t>(T * kModelK * 640, ok);
+        a.take<uint16_t>(T * kModelK * FF, ok);
     }
     if (mp.any) {
         q8.take<uint8_t>(mmq::q8_bytes((int64_t) (T * kModelK), N), ok);
-        q8.take<float>(GR * 640, ok);
-        q8.take<uint8_t>(mmq::q8_bytes((int64_t) GR, 640), ok);
+        q8.take<float>(GR * FF, ok);
+        q8.take<uint8_t>(mmq::q8_bytes((int64_t) GR, FF), ok);
     }
     Alloc all = a;   // carve's order: the larger of the two sets, then the latent buffers
     all.used = std::max(a.used, q8.used);
@@ -1830,9 +1835,9 @@ uint64_t moe_set_bytes(size_t T, int64_t n_expert) {
     if (strata::kernels::cpu::expert_layout().mixed()) {
         all.take<float>(T * N, ok);
         all.take<uint8_t>(T * (N / 32) * 36, ok);
-        all.take<uint8_t>(strata::kernels::bih3_r1q2_prompt_scratch_bytes((int64_t) T, N, 640), ok);
+        all.take<uint8_t>(strata::kernels::bih3_r1q2_prompt_scratch_bytes((int64_t) T, N, FF), ok);
         all.take<int32_t>(bih3_meta_ints(T, kModelK, n_expert), ok);
-        all.take<uint8_t>(kBih3PassExperts * strata::kernels::bih3_r1q2_code_bytes(N, 640), ok);
+        all.take<uint8_t>(kBih3PassExperts * strata::kernels::bih3_r1q2_code_bytes(N, FF), ok);
     }
     return all.used;
 }
@@ -2523,7 +2528,7 @@ bool Prefill::carve(size_t T, void* alloc) {
         m.y = a.take<float>(T * ZV, ok); m.y_h = a.take<uint16_t>(T * ZV, ok);
         Alloc b;
         b.base = base; b.cap = region; b.owned = &m.owned;
-        m.Kc = b.take<float>(T * 512, ok); m.Vc = b.take<float>(T * 512, ok); m.Qf = b.take<float>(T * 12288, ok);
+        m.Kc = b.take<float>(T * 512, ok); m.Vc = b.take<float>(T * 512, ok); m.Qf = b.take<float>(T * QF_DIM, ok);
         m.q = b.take<float>(T * ZV, ok); m.idx_raw = b.take<float>(T * 128, ok); m.q_idx = b.take<float>(T * 512, ok);
         m.attn = b.take<float>(T * ZV, ok); m.attn_h = b.take<uint16_t>(T * ZV, ok);
         m.sel_ids = b.take<int32_t>(T * (size_t) m.cap, ok);
@@ -2558,7 +2563,7 @@ bool Prefill::carve(size_t T, void* alloc) {
                                      : "a layer takes the FP16 fallback");
             }
         }
-        m.GU = c.take<float>(GR * 1280, ok);
+        m.GU = c.take<float>(GR * FF2, ok);
         m.Dm = c.take<float>(T * kModelK * N, ok);
         m.shared = c.take<float>(T * N, ok); m.sg = c.take<float>(T, ok);
         // Check actual address ranges, independently of the sizing pass: [base, base + c.used) contains
@@ -2566,17 +2571,17 @@ bool Prefill::carve(size_t T, void* alloc) {
         const auto x = reinterpret_cast<uintptr_t>(m.xn16), front = reinterpret_cast<uintptr_t>(base);
         m.xn16_disjoint = ok && m.xn16 && base &&
                           (x < front ? front - x >= T * D * sizeof(*m.xn16) : x - front >= c.used);
-        m.sgate = c.take<float>(T * 640, ok); m.sup = c.take<float>(T * 640, ok); m.sh_h = c.take<uint16_t>(T * 640, ok);
+        m.sgate = c.take<float>(T * FF, ok); m.sup = c.take<float>(T * FF, ok); m.sh_h = c.take<uint16_t>(T * FF, ok);
         // the experts' rows: FP16 (Xs, Hh) or int8 (Xq, H, Hq), at the same place (see moe_set_bytes)
         Alloc q8 = c;
         // the upper half of Dm's T*kModelK rows of N floats holds the T*kModelK rows of N halves
         m.Xs = !fb ? nullptr : xs_in_dm() && m.Dm ? reinterpret_cast<uint16_t*>(m.Dm) + T * kModelK * N
                                                   : c.take<uint16_t>(T * kModelK * N, ok);
-        m.Hh = fb ? c.take<uint16_t>(T * kModelK * 640, ok) : nullptr;
+        m.Hh = fb ? c.take<uint16_t>(T * kModelK * FF, ok) : nullptr;
         if (mp.any) {
             m.Xq = q8.take<uint8_t>(mmq::q8_bytes((int64_t) (T * kModelK), N), ok);
-            m.H = q8.take<float>(GR * 640, ok);
-            m.Hq = q8.take<uint8_t>(mmq::q8_bytes((int64_t) GR, 640), ok);
+            m.H = q8.take<float>(GR * FF, ok);
+            m.Hq = q8.take<uint8_t>(mmq::q8_bytes((int64_t) GR, FF), ok);
         }
         c.used = std::max(c.used, q8.used);
         {   // the latent MoE's buffers (latent_set_sizes' order)
@@ -2612,9 +2617,9 @@ bool Prefill::carve(size_t T, void* alloc) {
         if (strata::kernels::cpu::expert_layout().mixed()) {
             m.bih3_rotated = c.take<float>(T * N, ok);
             m.bih3_xq = c.take<uint8_t>(T * (N / 32) * 36, ok);
-            m.bih3_scratch = c.take<uint8_t>(strata::kernels::bih3_r1q2_prompt_scratch_bytes((int64_t) T, N, 640), ok);
+            m.bih3_scratch = c.take<uint8_t>(strata::kernels::bih3_r1q2_prompt_scratch_bytes((int64_t) T, N, FF), ok);
             m.bih3_meta = c.take<int32_t>(bih3_meta_ints(T, kModelK, m.g->n_expert), ok);
-            m.bih3_w = c.take<uint8_t>(kBih3PassExperts * strata::kernels::bih3_r1q2_code_bytes(N, 640), ok);
+            m.bih3_w = c.take<uint8_t>(kBih3PassExperts * strata::kernels::bih3_r1q2_code_bytes(N, FF), ok);
         }
         if (base == nullptr) ok = false;
     }
@@ -3883,14 +3888,18 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         gdn_prepare(conv, qkv, (const float*) wc->data, m.hbuf, ab, (const float*) wdt->data,
                                     (const float*) wsa->data, m.gate, m.beta, EPS, m.cs, (C - ZV) / 256, HV);
                     } else {
-                        gdn_gates(m.ab, (const float*) wdt->data, (const float*) wsa->data, m.gate, m.beta, T, m.cs);
-                        gdn_conv(conv, m.qkv, (const float*) wc->data, m.hbuf, T, EPS, m.cs);
+                        gdn_gates(m.ab, (const float*) wdt->data, (const float*) wsa->data, m.gate, m.beta, T, m.cs,
+                                  g.ssm_k_heads, g.ssm_v_heads);
+                        gdn_conv(conv, m.qkv, (const float*) wc->data, m.hbuf, T, EPS, m.cs,
+                                 g.ssm_k_heads, g.ssm_v_heads);
                     }
                     pt.mark(kPfGdnRec, cs);
                     if (kva_state_only && !kva_gdn_norm)   // KVA: the recurrence without the output normalization
-                        gdn_recurrence_state_only(state, m.hbuf, m.gate, m.beta, m.y, T, m.cs);
+                        gdn_recurrence_state_only(state, m.hbuf, m.gate, m.beta, m.y, T, m.cs,
+                                                  g.ssm_k_heads, g.ssm_v_heads);
                     else
-                        gdn_recurrence(state, m.hbuf, m.gate, m.beta, m.z, (const float*) wnm->data, EPS, m.y, m.y_h, T, m.cs);
+                        gdn_recurrence(state, m.hbuf, m.gate, m.beta, m.z, (const float*) wnm->data, EPS, m.y, m.y_h, T, m.cs,
+                                       g.ssm_k_heads, g.ssm_v_heads);
                     pt.mark(kPfGdnOut, cs);
                     // KVA: the out projection feeds only the residual write and the MoE half
                     if (!kva_state_only && !native_proj(m.gemm, wo, m.y_h, m.bo, T_gemm, v.name("ssm_out.weight"), err)) return false;
@@ -3933,7 +3942,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     // KVA: the query projections have no consumer when only the KV/indexer state advances
                     if (!kva_state_only && !native_proj(m.gemm, wq, m.mixed_h, m.Qf, T_gemm, v.name("attn_q.weight"), err)) return false;
                     if (has_qsa_l && !kva_state_only)
-                        strata::kernels::flash_loop::lora_add(m.mixed, (int) N, m.Qf, 12288, pass, l,
+                        strata::kernels::flash_loop::lora_add(m.mixed, (int) N, m.Qf, QF_DIM, pass, l,
                                                               strata::kernels::flash_loop::Target::QsaQ, (int) T, m.cs);
                     if (!bf16_proj(m.gemm, wik, m.mixed_bf, m.idx_raw, T_gemm, v.name("indexer.k_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
                     if (!kva_state_only && !bf16_proj(m.gemm, wiq, m.mixed_bf, m.q_idx, T_gemm, v.name("indexer.q_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
@@ -4027,11 +4036,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     if (!kva_state_only) {   // KVA: a state-only layer has no queries
                         if (!fused_i4r) {
                             split_q(m.Qf, m.q, T, m.cs);
-                            kernels::rms_norm_rows(m.q, (const float*) wqn->data, 1, m.q, nullptr, 256, (int) (T * 24),
+                            kernels::rms_norm_rows(m.q, (const float*) wqn->data, 1, m.q, nullptr, (int) HD, (int) (T * NH),
                                                    EPS, m.cs);
-                            rope(m.q, T, 24, 256, 6144, p0, strata::kernels::rope_scaling(), m.cs);
-                            if (st.kv_i4r != 0) strata::kernels::fwht_i4r(m.q, T * 24, (int) s.head_dim, false, m.cs);
-                            else if (st.kv_rot) strata::kernels::fwht256_inplace_cuda(m.q, T * 24, m.cs);
+                            rope(m.q, T, (int) NH, (int) HD, (int) Q_DIM, p0, strata::kernels::rope_scaling(), m.cs);
+                            if (st.kv_i4r != 0) strata::kernels::fwht_i4r(m.q, T * NH, (int) s.head_dim, false, m.cs);
+                            else if (st.kv_rot) strata::kernels::fwht256_inplace_cuda(m.q, T * NH, m.cs);
                         }
                         kernels::rms_norm_rows(m.q_idx, (const float*) wiqn->data, 1, m.q_idx, nullptr, 128,
                                                (int) (T * 4), EPS, m.cs);
@@ -4182,7 +4191,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     qsa_attention(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, m.attn_scratch, m.attn,
                                   T, m.attn_batch, st.kv_rot || st.kv_hybrid, m.cs);
                     pt.mark(kPfQsa, cs);
-                    kernels::native_qsa_gate_apply(m.attn, m.Qf, nullptr, (int) (T * 24), 256, m.cs, m.attn_h);
+                    kernels::native_qsa_gate_apply(m.attn, m.Qf, nullptr, (int) (T * NH), (int) HD, m.cs, m.attn_h);
                     if (!native_proj(m.gemm, wo, m.attn_h, m.bo, T_gemm, v.name("attn_output.weight"), err)) return false;
                     if (has_qsa_l) strata::kernels::flash_loop::lora_add_f16(m.attn_h, (int) ZV, m.bo, (int) N,
                                                                               pass, l, strata::kernels::flash_loop::Target::QsaO, (int) T, m.cs);
@@ -4204,14 +4213,14 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     route(m.logits, m.ids, m.w, T, m.g->n_expert, m.cs, (int) K);
                     // the shared expert and its scalar gate
                     if (!native_proj(m.gemm, wsg, m.mixed_h, m.sgate, T_gemm, v.name("ffn_gate_shexp.weight"), err)) return false;
-                    if (has_sh_l) strata::kernels::flash_loop::lora_add(m.mixed, (int) N, m.sgate, 640, pass, l,
+                    if (has_sh_l) strata::kernels::flash_loop::lora_add(m.mixed, (int) N, m.sgate, FF, pass, l,
                                                                          strata::kernels::flash_loop::Target::ShGate, (int) T, m.cs);
                     if (!native_proj(m.gemm, wsu, m.mixed_h, m.sup, T_gemm, v.name("ffn_up_shexp.weight"), err)) return false;
-                    if (has_sh_l) strata::kernels::flash_loop::lora_add(m.mixed, (int) N, m.sup, 640, pass, l,
+                    if (has_sh_l) strata::kernels::flash_loop::lora_add(m.mixed, (int) N, m.sup, FF, pass, l,
                                                                          strata::kernels::flash_loop::Target::ShUp, (int) T, m.cs);
                     swiglu_pair(m.sgate, m.sup, m.sh_h, T, m.cs);
                     if (!native_proj(m.gemm, wsd, m.sh_h, m.shared, T_gemm, v.name("ffn_down_shexp.weight"), err)) return false;
-                    if (has_sh_l) strata::kernels::flash_loop::lora_add_f16(m.sh_h, 640, m.shared, (int) N, pass, l,
+                    if (has_sh_l) strata::kernels::flash_loop::lora_add_f16(m.sh_h, FF, m.shared, (int) N, pass, l,
                                                                              strata::kernels::flash_loop::Target::ShDown, (int) T, m.cs);
                     if (wgi->kind != core::WeightKind::Bf16InF32) { err = "prefill: shared gate is not BF16"; return false; }
                     m.gemm.bf16(m.mixed_bf, (const uint16_t*) wgi->data, m.sg, T_gemm, 1, N);
@@ -4257,18 +4266,18 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         pt.mark(kPfGemmGU, cs);
                         const uint8_t* const* layer_wtab = m.gpu_res_wtab_dev + l * n_exp;
                         mmq::Product gu;
-                        gu.type = mmq_gt; gu.w_rows = 1280; gu.w_cols = ew; gu.n = (int) n_exp; gu.xq = m.Xq;
+                        gu.type = mmq_gt; gu.w_rows = FF2; gu.w_cols = ew; gu.n = (int) n_exp; gu.xq = m.Xq;
                         gu.bounds = m.bounds_dev; gu.ids = m.ids_identity; gu.total_rows = nr; gu.max_rows = 0;
-                        gu.rows = nr; gu.dst = m.GU; gu.ld_dst = 1280; gu.wtab = layer_wtab; gu.woff = 0;
+                        gu.rows = nr; gu.dst = m.GU; gu.ld_dst = FF2; gu.wtab = layer_wtab; gu.woff = 0;
                         const bool fused = m.mmq_ctx->run_swiglu(gu, m.Hq, mmq_dt, nr, 0, false, m.cs);
                         if (!fused) {
                             m.mmq_ctx->run(gu, m.cs);
-                            mmq::swiglu(m.GU, m.H, nr, 640, false, m.cs, false);
-                            mmq::quantize(m.H, nullptr, m.Hq, mmq_dt, 640, 640, nr, m.cs, 0);
+                            mmq::swiglu(m.GU, m.H, nr, FF, false, m.cs, false);
+                            mmq::quantize(m.H, nullptr, m.Hq, mmq_dt, FF, FF, nr, m.cs, 0);
                         }
                         pt.mark(kPfGemmD, cs);
                         mmq::Product dn;
-                        dn.type = mmq_dt; dn.w_rows = ew; dn.w_cols = 640; dn.n = (int) n_exp; dn.xq = m.Hq;
+                        dn.type = mmq_dt; dn.w_rows = ew; dn.w_cols = FF; dn.n = (int) n_exp; dn.xq = m.Hq;
                         dn.bounds = m.bounds_dev; dn.ids = m.ids_identity; dn.total_rows = nr; dn.max_rows = 0;
                         dn.rows = nr; dn.dst = m.Dm; dn.ld_dst = ew; dn.wtab = layer_wtab; dn.woff = f.down_off;
                         m.mmq_ctx->run(dn, m.cs);
@@ -4829,9 +4838,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         // outputs U's rows)
                         const int64_t ew = lay.native ? lay.fmt[(size_t) l].n_embd : N;
                         float* const ex_out = m.latent_ ? m.lmmq_yl_ : m.Dm;
-                        const size_t mmq_gub = use_mmq ? mmq::matrix_bytes(mmq_gt, 1280, ew) : 0;
+                        const size_t mmq_gub = use_mmq ? mmq::matrix_bytes(mmq_gt, FF2, ew) : 0;
                         // NVFP4: a down slot keeps the expert's tail after its rows (the gathers copy it with them)
-                        const size_t mmq_dmat = use_mmq ? mmq::matrix_bytes(mmq_dt, ew, 640) : 0;
+                        const size_t mmq_dmat = use_mmq ? mmq::matrix_bytes(mmq_dt, ew, FF) : 0;
                         const bool nv_tail = use_mmq && lay.native && lay.fmt[(size_t) l].tail_off != 0;
                         const size_t mmq_db = mmq_dmat + (nv_tail ? strata::kernels::nvfp4::kTailBytes : 0);
                         host_group_ms += ms_since(t_group);
@@ -4976,19 +4985,19 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 pt.mark(kPfGemmGU, cs);
                                 if (fuse_bih3)
                                     strata::kernels::bih3_r1q2_gemm_grouped_f16(bl, false, m.Xs, fgu.data(), fk.data(), m.GU,
-                                                                                1280, m.xb_dev + j0, G, maxr, m.cs);
+                                                                                FF2, m.xb_dev + j0, G, maxr, m.cs);
                                 else
                                     strata::kernels::iq_gemm_grouped_f16(ffmt->gu_type, m.Xs, fgu.data(), ffmt->n_ff, m.GU,
-                                                                         1280, m.xb_dev + j0, G, maxr, 1280, N, m.cs);
-                                swiglu_interleaved(m.GU + r0 * 1280, m.Hh + r0 * 640, nr, m.cs);
-                                if (had_d) strata::kernels::hadamard_rows_f16(m.Hh + r0 * 640, nr, 640, had_block, had_sh, m.cs);
+                                                                         FF2, m.xb_dev + j0, G, maxr, FF2, N, m.cs);
+                                swiglu_interleaved(m.GU + r0 * FF2, m.Hh + r0 * FF, nr, m.cs);
+                                if (had_d) strata::kernels::hadamard_rows_f16(m.Hh + r0 * FF, nr, FF, had_block, had_sh, m.cs);
                                 pt.mark(kPfGemmD, cs);
                                 if (fuse_bih3)
                                     strata::kernels::bih3_r1q2_gemm_grouped_f16(bl, true, m.Hh, fgu.data(), fk.data(), m.Dm, N,
                                                                                 m.xb_dev + j0, G, maxr, m.cs);
                                 else
                                     strata::kernels::iq_gemm_grouped_f16(ffmt->d_type, m.Hh, fd.data(), 0, m.Dm, N,
-                                                                         m.xb_dev + j0, G, maxr, N, 640, m.cs);
+                                                                         m.xb_dev + j0, G, maxr, N, FF, m.cs);
                                 stats_.experts_resident += G;
                             }
                         }
@@ -5263,11 +5272,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 pt.mark(kPfGemmGU, cs);
                                 const uint8_t* ring0 = mmq_direct ? slot_ptr((int) (j0 % MMQ_RING)) : nullptr;
                                 mmq::Product gu;
-                                gu.w = mmq_direct ? ring0 : m.grp_gu; gu.type = mmq_gt; gu.w_rows = 1280; gu.w_cols = ew;
+                                gu.w = mmq_direct ? ring0 : m.grp_gu; gu.type = mmq_gt; gu.w_rows = FF2; gu.w_cols = ew;
                                 gu.expert_bytes = mmq_direct ? MMQ_SLOT() : mmq_gub;
                                 // the chunk's rows read (absolute bounds), the group's rows written from 0 (ids_rel)
                                 gu.n = ngx; gu.xq = m.Xq; gu.bounds = m.bounds_dev + j0; gu.ids = m.ids_rel;
-                                gu.total_rows = T * K; gu.max_rows = maxr; gu.rows = nr; gu.dst = m.GU; gu.ld_dst = 1280;
+                                gu.total_rows = T * K; gu.max_rows = maxr; gu.rows = nr; gu.dst = m.GU; gu.ld_dst = FF2;
                                 const auto* tabs = reinterpret_cast<const uint8_t* const*>(m.tab_dev);
                                 if (mtab) { gu.wtab = tabs + j0; gu.woff = 0; }
                                 // the SwiGLU and the down's int8 rows in the gate/up kernel where it takes them
@@ -5275,7 +5284,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                    m.mmq_ctx->run_swiglu(gu, m.Hq, mmq_dt, nr, 0, !lay.native, m.cs);
                                 if (!fused) m.mmq_ctx->run(gu, m.cs);
                                 mmq::Product dn;
-                                dn.w = mmq_direct ? ring0 + f.down_off : m.grp_d; dn.type = mmq_dt; dn.w_rows = ew; dn.w_cols = 640;
+                                dn.w = mmq_direct ? ring0 + f.down_off : m.grp_d; dn.type = mmq_dt; dn.w_rows = ew; dn.w_cols = FF;
                                 dn.expert_bytes = mmq_direct ? MMQ_SLOT() : mmq_db;
                                 dn.n = ngx; dn.xq = m.Hq; dn.bounds = m.bounds_dev + n + 1 + g * (MMQ_GROUP + 1);
                                 dn.ids = m.ids_identity; dn.total_rows = nr; dn.max_rows = maxr; dn.dst = ex_out + r0 * ew;
@@ -5284,10 +5293,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 // NVFP4: the experts' s_gate / s_up into the SwiGLU, s_down on the down rows (after
                                 // each expert's down matrix in every slot form: mmq::TailAt)
                                 const mmq::TailAt tails = mmq::tails_of(dn, mmq_dmat);
-                                if (nv_tail) mmq::swiglu_tails(m.GU, m.H, nr, 640, gu.bounds, ngx, tails, m.cs);
-                                else if (!fused) mmq::swiglu(m.GU, m.H, nr, 640, !lay.native, m.cs, canon_l);
+                                if (nv_tail) mmq::swiglu_tails(m.GU, m.H, nr, FF, gu.bounds, ngx, tails, m.cs);
+                                else if (!fused) mmq::swiglu(m.GU, m.H, nr, FF, !lay.native, m.cs, canon_l);
                                 pt.mark(kPfGemmD, cs);
-                                if (!fused) mmq::quantize(m.H, nullptr, m.Hq, mmq_dt, 640, 640, nr, m.cs, canon_l ? 32 : 0);
+                                if (!fused) mmq::quantize(m.H, nullptr, m.Hq, mmq_dt, FF, FF, nr, m.cs, canon_l ? 32 : 0);
                                 grp_rows_last = nr;
                                 m.mmq_ctx->run(dn, m.cs);
                                 if (nv_tail) mmq::scale_rows_tails(dn.dst, ew, ew, nr, dn.bounds, ngx, tails, m.cs);
@@ -5340,15 +5349,15 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             for (size_t i = j0; i <= j; ++i) maxr = std::max<int64_t>(maxr, m.cnt[(size_t) order[i]]);
                             const int64_t r0 = m.xb_host[j0], nr = m.xb_host[j + 1] - r0;
                             pt.mark(kPfGemmGU, cs);
-                            if (!Gemm::f16_groups(m.Xs, m.dq_gu, GU_ELEMS, m.GU, m.xb_host.data() + j0, q + 1, 1280, N, m.cs))
+                            if (!Gemm::f16_groups(m.Xs, m.dq_gu, GU_ELEMS, m.GU, m.xb_host.data() + j0, q + 1, FF2, N, m.cs))
                                 strata::kernels::xmx_gemm_grouped(m.Xs, m.dq_gu, GU_ELEMS, m.GU, m.xb_dev + j0, q + 1, maxr,
-                                                                  1280, N, m.cs);
-                            swiglu_interleaved(m.GU + r0 * 1280, m.Hh + r0 * 640, nr, m.cs);
-                            if (had_d) strata::kernels::hadamard_rows_f16(m.Hh + r0 * 640, nr, 640, had_block, had_sh, m.cs);
+                                                                  FF2, N, m.cs);
+                            swiglu_interleaved(m.GU + r0 * FF2, m.Hh + r0 * FF, nr, m.cs);
+                            if (had_d) strata::kernels::hadamard_rows_f16(m.Hh + r0 * FF, nr, FF, had_block, had_sh, m.cs);
                             pt.mark(kPfGemmD, cs);
-                            if (!Gemm::f16_groups(m.Hh, m.dq_d, D_ELEMS, m.Dm, m.xb_host.data() + j0, q + 1, N, 640, m.cs))
+                            if (!Gemm::f16_groups(m.Hh, m.dq_d, D_ELEMS, m.Dm, m.xb_host.data() + j0, q + 1, N, FF, m.cs))
                                 strata::kernels::xmx_gemm_grouped(m.Hh, m.dq_d, D_ELEMS, m.Dm, m.xb_dev + j0, q + 1, maxr, N,
-                                                                  640, m.cs);
+                                                                  FF, m.cs);
                             return true;
                         };
                         if (!stream_all) {
@@ -5631,9 +5640,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             };
                             // (the CPU's rows of GU and H are never written by the GPU: not counted, upstream 4322e241)
                             // (the int8 path's GU and H hold the last group's rows only)
-                            const int64_t bgu = bad(m.GU, (use_mmq ? grp_rows_last : rows_gpu) * 1280), bdm = bad(m.Dm, T * K * N),
+                            const int64_t bgu = bad(m.GU, (use_mmq ? grp_rows_last : rows_gpu) * FF2), bdm = bad(m.Dm, T * K * N),
                                           bbo = bad(m.bo, T * N);
-                            const int64_t bh = use_mmq && m.H ? bad(m.H, grp_rows_last * 640) : -1;
+                            const int64_t bh = use_mmq && m.H ? bad(m.H, grp_rows_last * FF) : -1;
                             static int64_t reported = -1;
                             if ((bgu || bdm || bbo || bh > 0) && reported != stats_.chunks) {
                                 reported = stats_.chunks;
@@ -6729,8 +6738,8 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
         };
         const int mmq_gt = lay.native ? lay.fmt[(size_t) l].gu_type : 42;
         const int mmq_dt = lay.native ? lay.fmt[(size_t) l].d_type : 42;
-        const size_t mmq_gub = use_mmq ? mmq::matrix_bytes(mmq_gt, 1280, N) : 0;
-        const size_t mmq_db = use_mmq ? mmq::matrix_bytes(mmq_dt, N, 640) : 0;
+        const size_t mmq_gub = use_mmq ? mmq::matrix_bytes(mmq_gt, FF2, N) : 0;
+        const size_t mmq_db = use_mmq ? mmq::matrix_bytes(mmq_dt, N, FF) : 0;
         static const bool dq_fused = [] {   // STRATA_PF_DQ_FUSED=0: the two launches, as the default path
             const char* v = strata::env_get("PF_DQ_FUSED");
             return v == nullptr || std::strtol(v, nullptr, 10) != 0;
@@ -6805,32 +6814,32 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
                 if (had_gu) strata::kernels::hadamard_rows_f16(m.Xs, gp.nr, N, had_block, had_sx, cs);
                 const int32_t* hb = bounds + gp.b_at;   // host values (f16_groups)
                 pt.mark(kPfGemmGU, cs);
-                if (!Gemm::f16_groups(m.Xs, m.dq_gu, GU_ELEMS, m.GU, hb, ngx, 1280, N, cs))
+                if (!Gemm::f16_groups(m.Xs, m.dq_gu, GU_ELEMS, m.GU, hb, ngx, FF2, N, cs))
                     strata::kernels::xmx_gemm_grouped(m.Xs, m.dq_gu, GU_ELEMS, m.GU, d_bounds + gp.b_at, ngx, gp.maxr,
-                                                      1280, N, cs);
+                                                      FF2, N, cs);
                 swiglu_interleaved(m.GU, m.Hh, gp.nr, cs);
-                if (had_d) strata::kernels::hadamard_rows_f16(m.Hh, gp.nr, 640, had_block, had_sh, cs);
+                if (had_d) strata::kernels::hadamard_rows_f16(m.Hh, gp.nr, FF, had_block, had_sh, cs);
                 pt.mark(kPfGemmD, cs);
-                if (!Gemm::f16_groups(m.Hh, m.dq_d, D_ELEMS, m.Dm, hb, ngx, N, 640, cs))
+                if (!Gemm::f16_groups(m.Hh, m.dq_d, D_ELEMS, m.Dm, hb, ngx, N, FF, cs))
                     strata::kernels::xmx_gemm_grouped(m.Hh, m.dq_d, D_ELEMS, m.Dm, d_bounds + gp.b_at, ngx, gp.maxr, N,
-                                                      640, cs);
+                                                      FF, cs);
                 ++lm_groups_f16;
             } else {
                 pt.mark(kPfGemmGU, cs);
                 mmq::quantize(lb.mixed, d_row_tok + gp.r0, m.Xq, mmq_gt, N, N, gp.nr, cs);
                 mmq::Product gu;
-                gu.w = grp_gu; gu.type = mmq_gt; gu.w_rows = 1280; gu.w_cols = N; gu.expert_bytes = mmq_gub;
+                gu.w = grp_gu; gu.type = mmq_gt; gu.w_rows = FF2; gu.w_cols = N; gu.expert_bytes = mmq_gub;
                 gu.n = ngx; gu.xq = m.Xq; gu.bounds = d_bounds + gp.b_at; gu.ids = m.ids_identity;
-                gu.total_rows = gp.nr; gu.max_rows = gp.maxr; gu.rows = gp.nr; gu.dst = m.GU; gu.ld_dst = 1280;
+                gu.total_rows = gp.nr; gu.max_rows = gp.maxr; gu.rows = gp.nr; gu.dst = m.GU; gu.ld_dst = FF2;
                 const bool fused = m.mmq_ctx->run_swiglu(gu, m.Hq, mmq_dt, gp.nr, 0, !lay.native, cs);
                 if (!fused) {
                     m.mmq_ctx->run(gu, cs);
-                    mmq::swiglu(m.GU, m.H, gp.nr, 640, !lay.native, cs);
+                    mmq::swiglu(m.GU, m.H, gp.nr, FF, !lay.native, cs);
                 }
                 pt.mark(kPfGemmD, cs);
-                if (!fused) mmq::quantize(m.H, nullptr, m.Hq, mmq_dt, 640, 640, gp.nr, cs);
+                if (!fused) mmq::quantize(m.H, nullptr, m.Hq, mmq_dt, FF, FF, gp.nr, cs);
                 mmq::Product dn;
-                dn.w = grp_d; dn.type = mmq_dt; dn.w_rows = N; dn.w_cols = 640; dn.expert_bytes = mmq_db;
+                dn.w = grp_d; dn.type = mmq_dt; dn.w_rows = N; dn.w_cols = FF; dn.expert_bytes = mmq_db;
                 dn.n = ngx; dn.xq = m.Hq; dn.bounds = d_bounds + gp.b_at; dn.ids = m.ids_identity;
                 dn.total_rows = gp.nr; dn.max_rows = gp.maxr; dn.rows = gp.nr; dn.dst = m.Dm; dn.ld_dst = N;
                 m.mmq_ctx->run(dn, cs);
@@ -7144,11 +7153,14 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
                             gdn_prepare(conv, qkv, (const float*) wc->data, m.hbuf, ab, (const float*) wdt->data,
                                         (const float*) wsa->data, m.gate, m.beta, EPS, cs, (C - ZV) / 256, HV);
                         } else {
-                            gdn_gates(m.ab, (const float*) wdt->data, (const float*) wsa->data, m.gate, m.beta, T, cs);
-                            gdn_conv(conv, m.qkv, (const float*) wc->data, m.hbuf, T, EPS, cs);
+                            gdn_gates(m.ab, (const float*) wdt->data, (const float*) wsa->data, m.gate, m.beta, T, cs,
+                                      g.ssm_k_heads, g.ssm_v_heads);
+                            gdn_conv(conv, m.qkv, (const float*) wc->data, m.hbuf, T, EPS, cs,
+                                     g.ssm_k_heads, g.ssm_v_heads);
                         }
                         pt.mark(kPfGdnRec, cs);
-                        gdn_recurrence(state, m.hbuf, m.gate, m.beta, m.z, (const float*) wnm->data, EPS, m.y, m.y_h, T, cs);
+                        gdn_recurrence(state, m.hbuf, m.gate, m.beta, m.z, (const float*) wnm->data, EPS, m.y, m.y_h, T, cs,
+                                       g.ssm_k_heads, g.ssm_v_heads);
                         pt.mark(kPfGdnOut, cs);
                         if (!native_proj(m.gemm, wo, m.y_h, m.bo, T, v.name("ssm_out.weight"), err)) return false;
                         ++gdn_index;
@@ -7253,11 +7265,11 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
                         }
                         if (!fused_i4r) {
                             split_q(m.Qf, m.q, T, cs);
-                            kernels::rms_norm_rows(m.q, (const float*) wqn->data, 1, m.q, nullptr, 256, (int) (T * 24),
+                            kernels::rms_norm_rows(m.q, (const float*) wqn->data, 1, m.q, nullptr, (int) HD, (int) (T * NH),
                                                    EPS, cs);
-                            rope(m.q, T, 24, 256, 6144, p0, strata::kernels::rope_scaling(), cs);
-                            if (st.kv_i4r != 0) strata::kernels::fwht_i4r(m.q, T * 24, (int) s.head_dim, false, cs);
-                            else if (st.kv_rot) strata::kernels::fwht256_inplace_cuda(m.q, T * 24, cs);
+                            rope(m.q, T, (int) NH, (int) HD, (int) Q_DIM, p0, strata::kernels::rope_scaling(), cs);
+                            if (st.kv_i4r != 0) strata::kernels::fwht_i4r(m.q, T * NH, (int) s.head_dim, false, cs);
+                            else if (st.kv_rot) strata::kernels::fwht256_inplace_cuda(m.q, T * NH, cs);
                         }
                         kernels::rms_norm_rows(m.q_idx, (const float*) wiqn->data, 1, m.q_idx, nullptr, 128,
                                                (int) (T * 4), EPS, cs);
@@ -7302,7 +7314,7 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
                         qsa_attention(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, m.attn_scratch, m.attn,
                                       T, m.attn_batch, st.kv_rot || st.kv_hybrid, cs);
                         pt.mark(kPfQsa, cs);
-                        kernels::native_qsa_gate_apply(m.attn, m.Qf, nullptr, (int) (T * 24), 256, cs, m.attn_h);
+                        kernels::native_qsa_gate_apply(m.attn, m.Qf, nullptr, (int) (T * NH), (int) HD, cs, m.attn_h);
                         if (!native_proj(m.gemm, wo, m.attn_h, m.bo, T_gemm, v.name("attn_output.weight"), err)) return false;
                         ++qsa_index;
                     } else {

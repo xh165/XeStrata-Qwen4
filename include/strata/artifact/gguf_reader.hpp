@@ -37,6 +37,7 @@
 #include <memory>
 
 #include "strata/platform/mapped_file.hpp"
+#include "strata/core/layout.hpp"
 
 namespace strata {
 
@@ -629,8 +630,11 @@ private:
 // ---- architecture guard (P1.S2). The engine is specialised to ONE model; anything else must be
 // refused with a precise error rather than silently mis-run.
 struct Qwen4ExpGuard {
-    uint32_t block_count = 48, hidden = 2560, experts = 0, experts_used = 0, head_count = 24,
-             head_count_kv = 2;   // 0 = presence-only: pruned variants (GSQ-RCO Coder) legitimately ship
+    uint32_t block_count = static_cast<uint32_t>(core::kCompiledGeometry.n_layers),
+             hidden = static_cast<uint32_t>(core::kCompiledGeometry.n_embd),
+             experts = 0, experts_used = 0,
+             head_count = static_cast<uint32_t>(core::kCompiledGeometry.n_head),
+             head_count_kv = static_cast<uint32_t>(core::kCompiledGeometry.n_head_kv);   // 0 = presence-only: pruned variants (GSQ-RCO Coder) legitimately ship
                                   // fewer experts than the canonical 512; the graph reads the true value
 };
 

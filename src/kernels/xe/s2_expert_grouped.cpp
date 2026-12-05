@@ -16,6 +16,7 @@
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/q8_act.hpp"
 #include "strata/core/runtime.hpp"
+#include "strata/core/layout.hpp"
 #include "cuda_intrinsics.hpp"
 #define STRATA_DEVICE_ARCH_TAG_TU xe_s2_expert_grouped
 #include "strata/kernels/device_arch_tag.hpp"
@@ -46,8 +47,8 @@ namespace {
 
 using xe::dp4a;
 
-constexpr int H = 2560;
-constexpr int FF = 640;
+constexpr int H = (int) core::kCompiledGeometry.n_embd;
+constexpr int FF = (int) core::kCompiledGeometry.n_ff;
 static_assert(FF % 32 == 0, "swiglu_q8_launch works in whole 32-value blocks");
 constexpr int QK = 64;                       // Q2_0's group: one fp16 scale per 64 weights
 constexpr int ROW_GU = H / 4;                // 640 B of codes per gate/up row (2 bits per element)

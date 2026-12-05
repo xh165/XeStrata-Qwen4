@@ -139,7 +139,7 @@ bool eligible(const strata::TensorInfo& tensor, bool include_ple_key) {
     // fallback.
     if (name == "blk.1.ple_key.weight")
         return include_ple_key && (tensor.type == 42 || tensor.type == 18 || tensor.type == 23 || tensor.type == 8);
-    static const char* suffixes[] = {".attn_qkv.weight", ".attn_gate.weight", ".ssm_out.weight",
+    static const char* suffixes[] = {".attn_qkv.weight", ".attn_gate.weight", ".attn_qkv_gate.weight", ".ssm_out.weight",
         ".attn_q.weight", ".attn_k.weight", ".attn_v.weight", ".attn_output.weight",
         ".ffn_gate_shexp.weight", ".ffn_up_shexp.weight", ".ffn_down_shexp.weight"};
     for (const char* suffix : suffixes) if (name.ends_with(suffix)) return true;
@@ -621,6 +621,45 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 if (!in_range(tensor.name) && tensor.name.find("ple") == std::string::npos) continue;
                 if (!seen.insert(tensor.name).second) {
                     err = "native dense: duplicate tensor " + tensor.name; return false;
+                }
+                if (tensor.name.ends_with(".attn_qkv_gate.weight")) {
+                    if (!strata::kernels::native_mmvq_supported((int) tensor.type)) continue;
+                    const std::string pfx = tensor.name.substr(0, tensor.name.size() - std::strlen("attn_qkv_gate.weight"));
+                    auto fq = table.table_.find(pfx + "attn_qkv.weight");
+                    auto fg = table.table_.find(pfx + "attn_gate.weight");
+                    if (fq == table.table_.end() || fg == table.table_.end()) {
+                        err = "native dense: split targets absent from canonical table for " + tensor.name; return false;
+                    }
+                    auto& rq = fq->second;
+                    auto& rg = fg->second;
+                    if (tensor.shape.size() != 2 || tensor.shape[0] != (uint64_t) rq.ne0 ||
+                        rq.ne0 != rg.ne0 || tensor.shape[1] != (uint64_t) (rq.ne1 + rg.ne1)) {
+                        err = "native dense: incompatible fused matrix " + tensor.name; return false;
+                    }
+                    const auto bq = strata::kernels::native_mmvq_weight_bytes((int) tensor.type, (int) rq.ne0, (int) rq.ne1);
+                    const auto bg = strata::kernels::native_mmvq_weight_bytes((int) tensor.type, (int) rg.ne0, (int) rg.ne1);
+                    const uint8_t* src = static_cast<const uint8_t*>(gguf.tensor_data(tensor));
+                    auto upload_slice = [&](strata::core::WeightRef& ref, const std::string& nm, const uint8_t* sptr, uint64_t nbytes) -> bool {
+                        void* data = take(nm, nbytes);
+                        bool ok = data != nullptr && strata::gpu::copy(data, sptr, nbytes);
+                        if (!ok) { err = "native dense upload " + nm + ": " + strata::gpu::last_error(); return false; }
+                        int type = (int) tensor.type;
+                        if (type == 14 && strata::kernels::native_q6_k_rows_ok((int) ref.ne0)) {
+                            strata::kernels::native_q6_k_to_rows(data, (int) ref.ne0, (int) ref.ne1, &compute);
+                            type = strata::kernels::kNativeQ6KRows;
+                        } else if (type == 8 && strata::kernels::native_q8_0_rows_ok((int) ref.ne0)) {
+                            strata::kernels::native_q8_0_to_rows(data, (int) ref.ne0, (int) ref.ne1, &compute);
+                            type = strata::kernels::kNativeQ8Rows;
+                        }
+                        max_in = (std::max)(max_in, (int) ref.ne0);
+                        total += nbytes;
+                        pending.push_back(Pending{&ref, type, nbytes, data});
+                        return true;
+                    };
+                    if (!upload_slice(rq, pfx + "attn_qkv.weight", src, bq)) return false;
+                    if (!upload_slice(rg, pfx + "attn_gate.weight", src + bq, bg)) return false;
+                    strata::core::release_mapped_pages(src, (size_t) (bq + bg));
+                    continue;
                 }
                 auto found = table.table_.find(tensor.name);
                 if (found == table.table_.end()) {
