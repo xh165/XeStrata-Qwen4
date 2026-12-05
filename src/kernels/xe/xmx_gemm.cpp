@@ -506,6 +506,29 @@ void xmx_gemm_grouped(const uint16_t* X, const uint16_t* W, int64_t w_stride, fl
 }
 
 namespace {
+// Narrow products and irregular remainder shapes occur in adapters and control projections. Keep them on a simple
+// one-work-item-per-output path: the subgroup kernel is optimized for wider, aligned rows and has left outputs
+// unwritten for irregular remainders on some SYCL backends.
+template<bool HALF>
+sycl::event narrow_rows_kernel(sycl::queue& q, const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N,
+                                int64_t K, int64_t ldy, bool accumulate) {
+    return q.parallel_for(sycl::range<1>((size_t) (T * N)), [=](sycl::id<1> id) {
+        const int64_t i = (int64_t) id[0], r = i / N, n = i % N;
+        const uint16_t* x = X + r * K;
+        const uint16_t* w = W + n * K;
+        float sum = 0.0f;
+        for (int64_t k = 0; k < K; ++k) {
+            const float a = HALF ? (float) sycl::bit_cast<sycl::half>(x[k])
+                                 : sycl::bit_cast<float>((uint32_t) x[k] << 16);
+            const float b = HALF ? (float) sycl::bit_cast<sycl::half>(w[k])
+                                 : sycl::bit_cast<float>((uint32_t) w[k] << 16);
+            sum = sycl::fma(a, b, sum);
+        }
+        float* y = Y + r * ldy + n;
+        *y = accumulate ? *y + sum : sum;
+    });
+}
+
 // gemm_rows on sub-groups of SG lanes: a sub-group a row of X and up to 16 outputs, so X is read once (one output a
 // sub-group read it N times: the hyper-connection's inject, N 4 K 10240, took 1.7 ms a chunk of 8192 tokens); 8 values
 // a load when K allows
@@ -558,6 +581,13 @@ void gemm_rows(XmxType t, const uint16_t* X, const uint16_t* W, float* Y, int64_
     if (T <= 0 || N <= 0) return;
     auto& q = core::Runtime::get().stream(stream);
     const bool half = t == XmxType::f16;
+    const bool irregular = N % 16 != 0 || K % 32 != 0;
+    if (N <= 16 || K <= 16 || irregular) {
+        const sycl::event e = half ? narrow_rows_kernel<true>(q, X, W, Y, T, N, K, ldy, accumulate)
+                                   : narrow_rows_kernel<false>(q, X, W, Y, T, N, K, ldy, accumulate);
+        finish(stream, e, "gemm_rows_narrow");
+        return;
+    }
     const sycl::event e = xe::narrow_sub_group(q) == 16 ? rows_kernel<16>(q, half, X, W, Y, T, N, K, ldy, accumulate)
                                                         : rows_kernel<32>(q, half, X, W, Y, T, N, K, ldy, accumulate);
     finish(stream, e, "gemm_rows");

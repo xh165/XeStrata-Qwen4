@@ -210,7 +210,14 @@ bool MossDit::open(const std::string& path, void* stream, std::string& err, bool
         s_ = stream;
         dry_ = dry;
         q8_ = q8;
-        w8_ = q8 && strata::env_get("NO_W8A8") == nullptr && prefill::Gemm::i8_usable(stream);
+        // MOSS's rotated W8A8 path exceeds the parity envelope on the tested Level Zero device, while Q8_0 passes.
+        // Keep the validated form as the default on Level Zero; an explicit opt-in remains available for users
+        // validating another device/driver. NO_W8A8 continues to force the non-W8A8 path everywhere.
+        const char* w8_override = strata::env_get("MOSS_W8A8");
+        const bool w8_requested = w8_override != nullptr && std::strtol(w8_override, nullptr, 10) != 0;
+        const bool w8_default = core::Runtime::get().stream(stream).get_backend() != sycl::backend::ext_oneapi_level_zero;
+        w8_ = q8 && strata::env_get("NO_W8A8") == nullptr && (w8_default || w8_requested) &&
+              prefill::Gemm::i8_usable(stream);
         files_ = std::make_unique<MossFile>(path);
         const MossFile& f = *files_;
         if (std::filesystem::is_directory(path)) {   // config.json's rope_base, where it differs from 10000

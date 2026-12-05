@@ -725,8 +725,14 @@ void qi_attention_bwd(const uint16_t* q16, const uint16_t* k16, const uint16_t* 
         switch (form) {
         case 0: return fused_bwd(q16, k16, v16, o32, lse, dO, T, heads, head_dim, q_, k_, v_, acc, stream, n_causal, 0,
                                  keys);
-        case 2: return library_bwd(q16, k16, v16, o32, lse, dO, T, heads, head_dim, q_, k_, v_, acc, stream, n_causal,
-                                   keys);
+        case 2:
+            // The Intel Level Zero SDPA backward JIT can segfault inside IGC for causal image-training shapes
+            // (B70, oneDNN graph sdp_bwd); keep the candidate out of both autotuning and execution there. The
+            // fused/products forms remain available, and other backends retain the library path.
+            if (n_causal > 0 && core::Runtime::get().stream(stream).get_backend() == sycl::backend::ext_oneapi_level_zero)
+                return false;
+            return library_bwd(q16, k16, v16, o32, lse, dO, T, heads, head_dim, q_, k_, v_, acc, stream, n_causal,
+                               keys);
         default:
             if (!products_v2(q16, k16, v16, o32, lse, dO, T, heads, head_dim, q_, k_, v_, acc, gemm, stream, n_causal,
                              keys))

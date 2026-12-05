@@ -31,6 +31,17 @@ using kernels::f16_from_f32;
 void lora_dx(const float* dh, const uint16_t* A, int64_t R, int64_t rank, int64_t K, float* dX, void* s) {
     constexpr int64_t kWG = 128, kChunk = 32;
     sycl::queue& q = dit_rows::q_of(s);
+    // The tiled subgroup reduction can produce non-finite dX for small rank/width products on Level Zero. This
+    // bounded scalar reduction is deterministic and keeps the large activation cases on the faster tiled kernel.
+    if (R * K <= (1 << 20)) {
+        q.parallel_for(sycl::range<1>((size_t) (R * K)), [=](sycl::id<1> id) {
+            const int64_t i = (int64_t) id[0], t = i / K, k = i % K;
+            float acc = 0.0f;
+            for (int64_t r = 0; r < rank; ++r) acc += dh[t * rank + r] * kernels::f32_from_f16(A[r * K + k]);
+            dX[i] += acc;
+        });
+        return;
+    }
     const size_t local = q.get_device().get_info<sycl::info::device::local_mem_size>();
     int64_t tr = 32;
     while (tr > 1 && (size_t) (tr * rank) * 4 > local / 2) tr /= 2;

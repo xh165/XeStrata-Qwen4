@@ -109,6 +109,12 @@ bool compare(const char* what, const std::vector<float>& got, const std::vector<
     const double c = r.dot / std::sqrt(r.ng * r.nw + 1e-30);
     std::printf("%-22s cos %.7f  rel %.3g  max %.3g%s\n", what, c, r.err / r.mag, r.mx,
                 c > 0.9999 ? "" : "  WRONG");
+    if (c <= 0.9999) {
+        std::printf("  mismatch detail: got_norm %.6g ref_norm %.6g;", std::sqrt(r.ng), std::sqrt(r.nw));
+        for (size_t i = 0; i < std::min<size_t>(8, got.size()); ++i)
+            std::printf(" [%zu] %.6g/%.6g", i, got[i], want[i]);
+        std::putchar('\n');
+    }
     return c > 0.9999;
 }
 
